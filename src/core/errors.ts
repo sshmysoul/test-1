@@ -12,6 +12,7 @@ export enum ErrorCode {
   AUTH_FAILED = 'AUTH_FAILED',
   API_KEY_EXPIRED = 'API_KEY_EXPIRED',
   INVALID_SIGNATURE = 'INVALID_SIGNATURE',
+  FORBIDDEN = 'FORBIDDEN',
 
   // Data errors
   MARKET_NOT_FOUND = 'MARKET_NOT_FOUND',
@@ -22,6 +23,7 @@ export enum ErrorCode {
   INSUFFICIENT_BALANCE = 'INSUFFICIENT_BALANCE',
   ORDER_REJECTED = 'ORDER_REJECTED',
   ORDER_FAILED = 'ORDER_FAILED',
+  ORDER_PARTIALLY_FILLED = 'ORDER_PARTIALLY_FILLED',
   MARKET_CLOSED = 'MARKET_CLOSED',
 
   // API errors
@@ -34,12 +36,29 @@ export enum ErrorCode {
   INVALID_CONFIG = 'INVALID_CONFIG',
 }
 
+/**
+ * Error type classification for proper handling
+ */
+export enum ErrorType {
+  /** Retryable network/rate limit errors */
+  RETRYABLE = 'RETRYABLE',
+  /** Fatal auth errors - should stop trading */
+  FATAL_AUTH = 'FATAL_AUTH',
+  /** Business logic errors - log and continue */
+  BUSINESS_LOGIC = 'BUSINESS_LOGIC',
+  /** Network errors - can retry with backoff */
+  NETWORK = 'NETWORK',
+  /** Unknown errors */
+  UNKNOWN = 'UNKNOWN',
+}
+
 export class PolymarketError extends Error {
   constructor(
     public code: ErrorCode,
     message: string,
     public retryable: boolean = false,
-    public originalError?: Error
+    public originalError?: Error,
+    public errorType?: ErrorType
   ) {
     super(message);
     this.name = 'PolymarketError';
@@ -59,36 +78,92 @@ export class PolymarketError extends Error {
         return new PolymarketError(
           ErrorCode.RATE_LIMITED,
           bodyMessage || 'Rate limited',
-          true
+          true,
+          undefined,
+          ErrorType.RETRYABLE
         );
       case 401:
         return new PolymarketError(
           ErrorCode.AUTH_FAILED,
-          bodyMessage || 'Authentication failed'
+          bodyMessage || 'Authentication failed',
+          false,
+          undefined,
+          ErrorType.FATAL_AUTH
         );
       case 403:
         return new PolymarketError(
-          ErrorCode.AUTH_FAILED,
-          bodyMessage || 'Forbidden'
+          ErrorCode.FORBIDDEN,
+          bodyMessage || 'Forbidden',
+          false,
+          undefined,
+          ErrorType.FATAL_AUTH
         );
       case 404:
         return new PolymarketError(
           ErrorCode.MARKET_NOT_FOUND,
-          bodyMessage || 'Resource not found'
+          bodyMessage || 'Resource not found',
+          false,
+          undefined,
+          ErrorType.BUSINESS_LOGIC
         );
       case 400:
         return new PolymarketError(
           ErrorCode.INVALID_RESPONSE,
-          bodyMessage || 'Bad request'
+          bodyMessage || 'Bad request',
+          false,
+          undefined,
+          ErrorType.BUSINESS_LOGIC
         );
       default:
         return new PolymarketError(
           ErrorCode.NETWORK_ERROR,
           bodyMessage || `HTTP ${status}`,
-          status >= 500
+          status >= 500,
+          undefined,
+          status >= 500 ? ErrorType.RETRYABLE : ErrorType.NETWORK
         );
     }
   }
+}
+
+/**
+ * Classify error type for proper handling
+ */
+export function classifyErrorType(error: unknown): ErrorType {
+  if (error instanceof PolymarketError && error.errorType) {
+    return error.errorType;
+  }
+
+  if (error instanceof PolymarketError) {
+    switch (error.code) {
+      case ErrorCode.RATE_LIMITED:
+      case ErrorCode.TIMEOUT:
+        return ErrorType.RETRYABLE;
+      case ErrorCode.AUTH_FAILED:
+      case ErrorCode.FORBIDDEN:
+      case ErrorCode.API_KEY_EXPIRED:
+      case ErrorCode.INVALID_SIGNATURE:
+        return ErrorType.FATAL_AUTH;
+      case ErrorCode.NETWORK_ERROR:
+        return error.retryable ? ErrorType.RETRYABLE : ErrorType.NETWORK;
+      case ErrorCode.ORDER_REJECTED:
+      case ErrorCode.ORDER_FAILED:
+      case ErrorCode.INSUFFICIENT_BALANCE:
+      case ErrorCode.MARKET_CLOSED:
+      case ErrorCode.MARKET_NOT_FOUND:
+        return ErrorType.BUSINESS_LOGIC;
+      default:
+        return ErrorType.UNKNOWN;
+    }
+  }
+
+  // Check for common network errors
+  const errorMessage = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  if (errorMessage.includes('network') || errorMessage.includes('econnrefused') || errorMessage.includes('timeout')) {
+    return ErrorType.NETWORK;
+  }
+
+  return ErrorType.UNKNOWN;
 }
 
 /**

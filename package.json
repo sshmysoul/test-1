@@ -32,7 +32,17 @@
     "example:ctf": "tsx examples/10-ctf-operations.ts",
     "example:live-arb": "tsx examples/11-live-arbitrage-scan.ts",
     "example:trending-arb": "tsx examples/12-trending-arb-monitor.ts",
-    "example:arb-service": "tsx examples/13-arbitrage-service.ts"
+    "example:arb-service": "tsx examples/13-arbitrage-service.ts",
+    "tui": "tsx scripts/dip-arb-tui.ts",
+    "tui:multi": "tsx scripts/dip-arb-multi-tui.ts",
+    "tui:spread": "tsx scripts/spread-arb-tui.ts",
+    "prices": "tsx scripts/live-prices.ts",
+    "bidask": "tsx scripts/live-bidask.ts",
+    "spread:live": "tsx scripts/spread-arb-live.ts",
+    "rt": "tsx scripts/realtime-bidask.ts",
+    "monitor": "tsx scripts/monitor.ts",
+    "backtest": "tsx scripts/backtest/run-backtest.ts",
+    "collect": "tsx scripts/backtest/collect-data.ts"
   },
   "keywords": [
     "polymarket",
@@ -54,14 +64,17 @@
   "dependencies": {
     "@polymarket/clob-client": "^5.1.3",
     "@polymarket/real-time-data-client": "^1.4.0",
-    "@catalyst-team/cache": "workspace:*",
     "@types/ws": "^8.18.1",
     "bottleneck": "^2.19.5",
     "ethers": "5",
+    "https-proxy-agent": "^7.0.6",
     "isomorphic-ws": "^5.0.0",
     "ws": "^8.18.3"
   },
   "devDependencies": {
+    "@types/blessed": "^0.1.25",
+    "blessed": "^0.1.81",
+    "blessed-contrib": "^4.11.0",
     "tsx": "^4.7.0",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"

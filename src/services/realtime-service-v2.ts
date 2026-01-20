@@ -1,19 +1,22 @@
 /**
  * RealtimeService V2
  *
- * Comprehensive real-time data service using official @polymarket/real-time-data-client.
+ * Comprehensive real-time data service using:
+ * - CLOB WebSocket (wss://ws-subscriptions-clob.polymarket.com) for market data (stable, official)
+ * - RTDS WebSocket (wss://ws-live-data.polymarket.com) for crypto prices, comments, etc.
  *
  * Supports ALL available topics:
- * - clob_market: price_change, agg_orderbook, last_trade_price, tick_size_change, market_created, market_resolved
- * - clob_user: order, trade (requires authentication)
- * - activity: trades, orders_matched
- * - crypto_prices: update (BTC, ETH, etc.)
- * - equity_prices: update (AAPL, etc.)
- * - comments: comment_created, comment_removed, reaction_created, reaction_removed
- * - rfq: request_*, quote_*
+ * - clob_market: price_change, book, last_trade_price, tick_size_change (via CLOB WebSocket)
+ * - clob_user: order, trade (requires authentication, via CLOB WebSocket)
+ * - crypto_prices: update (BTC, ETH, etc.) (via RTDS)
+ * - equity_prices: update (AAPL, etc.) (via RTDS)
+ * - comments: comment_created, comment_removed, reaction_created, reaction_removed (via RTDS)
+ * - rfq: request_*, quote_* (via RTDS)
  */
 
 import { EventEmitter } from 'events';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+import { WebSocket } from 'ws';
 import {
   RealTimeDataClient,
   type Message,
@@ -21,6 +24,9 @@ import {
   ConnectionStatus,
 } from '@polymarket/real-time-data-client';
 import type { PriceUpdate, BookUpdate, Orderbook, OrderbookLevel } from '../core/types.js';
+
+// CLOB WebSocket endpoint (official, stable for market data)
+const CLOB_WS_URL = 'wss://ws-subscriptions-clob.polymarket.com/ws/market';
 
 // ============================================================================
 // Types
@@ -253,13 +259,42 @@ export interface EquityPriceHandlers {
 // ============================================================================
 
 export class RealtimeServiceV2 extends EventEmitter {
+  // RTDS client (for crypto_prices, comments, etc.)
   private client: RealTimeDataClient | null = null;
+
+  // CLOB WebSocket client (for market data - more stable)
+  private clobWs: WebSocket | null = null;
+  private clobPingInterval: ReturnType<typeof setInterval> | null = null;
+  private clobReconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+  private clobWatchdogInterval: ReturnType<typeof setInterval> | null = null;
+  private clobConnected = false;
+  private clobSubscribedAssets: Set<string> = new Set();
+  private lastClobMessageTime = 0; // For watchdog - includes PONG
+  private lastClobDataTime = 0; // For watchdog - actual data only (not PONG)
+
+  // Connection state management to prevent leaks
+  private clobConnecting = false; // Prevent duplicate connection attempts
+  private clobDisconnecting = false; // Track graceful disconnection
+  private clobConnectionCount = 0; // Track total connections created (for debugging)
+
+  // PONG response tracking - aggressive for HFT
+  private lastPongTime = 0;
+  private pendingPing = false;
+  private missedPongs = 0;
+  private readonly MAX_MISSED_PONGS = 1; // 1 missed PONG = immediate reconnect
+
+  // Fast reconnection for HFT - minimal backoff with upper limit
+  private readonly RECONNECT_BASE_DELAY = 100; // 100ms base
+  private readonly RECONNECT_MAX_DELAY = 5000; // 5 seconds max (increased from 1s to prevent connection storms)
+  private readonly RECONNECT_MAX_ATTEMPTS = 50; // More attempts with fast retry
+  private reconnectAttempts = 0;
+
   private config: RealtimeServiceConfig;
   private subscriptions: Map<string, Subscription> = new Map();
   private subscriptionIdCounter = 0;
   private connected = false;
 
-  // Store subscription messages for reconnection
+  // Store subscription messages for reconnection (RTDS only)
   private subscriptionMessages: Map<string, { subscriptions: Array<{ topic: string; type: string; filters?: string; clob_auth?: ClobApiKeyCreds }> }> = new Map();
 
   // Caches
@@ -271,7 +306,7 @@ export class RealtimeServiceV2 extends EventEmitter {
     super();
     this.config = {
       autoReconnect: config.autoReconnect ?? true,
-      pingInterval: config.pingInterval ?? 5000,
+      pingInterval: config.pingInterval ?? 2000, // 2 seconds for HFT (faster disconnect detection)
       debug: config.debug ?? false,
     };
   }
@@ -281,52 +316,637 @@ export class RealtimeServiceV2 extends EventEmitter {
   // ============================================================================
 
   /**
-   * Connect to WebSocket server
+   * Connect to WebSocket servers (both CLOB and RTDS)
    */
   connect(): this {
-    if (this.client) {
-      this.log('Already connected or connecting');
-      return this;
+    // Connect to RTDS (for crypto_prices, comments, etc.)
+    // Ensure we don't create duplicate RTDS clients
+    if (!this.client) {
+      this.client = new RealTimeDataClient({
+        onConnect: this.handleConnect.bind(this),
+        onMessage: this.handleMessage.bind(this),
+        onStatusChange: this.handleStatusChange.bind(this),
+        autoReconnect: this.config.autoReconnect,
+        pingInterval: 5000, // RTDS uses 5 second ping
+      });
+      this.client.connect();
+    } else if (!this.connected) {
+      // Client exists but not connected - reconnect it
+      this.client.connect();
     }
 
-    this.client = new RealTimeDataClient({
-      onConnect: this.handleConnect.bind(this),
-      onMessage: this.handleMessage.bind(this),
-      onStatusChange: this.handleStatusChange.bind(this),
-      autoReconnect: this.config.autoReconnect,
-      pingInterval: this.config.pingInterval,
-    });
+    // Connect to CLOB WebSocket (for market data - more stable)
+    this.connectClobWs();
 
-    this.client.connect();
     return this;
   }
 
   /**
-   * Disconnect from WebSocket server
+   * Connect to CLOB WebSocket for market data
+   * Implements connection leak prevention through state management
    */
-  disconnect(): void {
-    if (this.client) {
-      this.client.disconnect();
-      this.client = null;
-      this.connected = false;
-      this.subscriptions.clear();
-      this.subscriptionMessages.clear();  // Clear reconnection list
+  private connectClobWs(): void {
+    // Prevent duplicate connection attempts
+    if (this.clobConnecting) {
+      this.log('[CLOB] Connection attempt already in progress, skipping');
+      return;
+    }
+
+    // Check existing connection state
+    if (this.clobWs) {
+      if (this.clobWs.readyState === WebSocket.OPEN) {
+        this.log('[CLOB] Already connected');
+        return;
+      }
+
+      // Close any existing connection that's not OPEN or CLOSED
+      if (this.clobWs.readyState === WebSocket.CONNECTING) {
+        this.log('[CLOB] Closing stale CONNECTING connection');
+        this.cleanupClobConnection();
+      } else if (this.clobWs.readyState === WebSocket.CLOSING) {
+        this.log('[CLOB] Waiting for existing connection to close');
+        // Schedule retry after connection closes - use reconnect timeout to track it
+        if (this.clobReconnectTimeout) {
+          clearTimeout(this.clobReconnectTimeout);
+        }
+        this.clobReconnectTimeout = setTimeout(() => this.connectClobWs(), 100);
+        return;
+      }
+    }
+
+    this.clobConnecting = true;
+    this.clobDisconnecting = false;
+    this.clobConnectionCount++;
+    this.log(`[CLOB] Connecting... (connection #${this.clobConnectionCount})`);
+
+    try {
+      this.clobWs = new WebSocket(CLOB_WS_URL);
+
+      this.clobWs.onopen = () => {
+        this.clobConnecting = false;
+        this.log('[CLOB] Connected');
+        this.clobConnected = true;
+        this.lastClobMessageTime = Date.now();
+        this.lastClobDataTime = Date.now();
+
+        // Reset reconnection state on successful connection
+        this.reconnectAttempts = 0;
+        this.missedPongs = 0;
+        this.pendingPing = false;
+
+        this.emit('clobConnected');
+
+        // Start ping interval (every 10 seconds as per official docs)
+        this.startClobPing();
+
+        // Start watchdog (force reconnect if no data for 30 seconds)
+        this.startClobWatchdog();
+
+        // Re-subscribe to all assets on reconnect
+        if (this.clobSubscribedAssets.size > 0) {
+          const assetIds = Array.from(this.clobSubscribedAssets);
+          this.log(`[CLOB] Subscribing to ${assetIds.length} assets`);
+          this.sendClobSubscribe(assetIds);
+        }
+      };
+
+      this.clobWs.onmessage = (event) => {
+        this.handleClobMessage(event.data as string);
+      };
+
+      this.clobWs.onerror = (error) => {
+        this.clobConnecting = false;
+        this.log(`[CLOB] Error: ${error}`);
+        this.emit('clobError', error);
+        // Note: onerror is usually followed by onclose, so we don't reconnect here
+        // to avoid duplicate reconnection attempts
+      };
+
+      this.clobWs.onclose = (event) => {
+        this.clobConnecting = false;
+        this.log(`[CLOB] Disconnected: code=${event.code}`);
+        this.clobConnected = false;
+
+        // Clean up resources
+        this.stopClobPing();
+        this.stopClobWatchdog();
+        this.emit('clobDisconnected');
+
+        // Auto-reconnect with exponential backoff (only if not gracefully disconnecting)
+        if (this.config.autoReconnect && !this.clobDisconnecting) {
+          this.scheduleReconnect();
+        } else if (this.clobDisconnecting) {
+          this.log('[CLOB] Graceful disconnect, not reconnecting');
+          this.clobDisconnecting = false;
+        }
+      };
+    } catch (error) {
+      this.clobConnecting = false;
+      this.log(`[CLOB] Failed to connect: ${error}`);
+      if (this.config.autoReconnect && !this.clobDisconnecting) {
+        this.scheduleReconnect();
+      }
     }
   }
 
   /**
-   * Check if connected
+   * Start CLOB WebSocket ping interval with PONG response tracking
+   */
+  private startClobPing(): void {
+    this.stopClobPing();
+    this.pendingPing = false;
+    this.missedPongs = 0;
+
+    this.clobPingInterval = setInterval(() => {
+      if (this.clobWs && this.clobWs.readyState === WebSocket.OPEN) {
+        // Check if previous PING received a PONG
+        if (this.pendingPing) {
+          this.missedPongs++;
+          this.log(`[CLOB] Missed PONG response (${this.missedPongs}/${this.MAX_MISSED_PONGS})`);
+          if (this.missedPongs >= this.MAX_MISSED_PONGS) {
+            this.log('[CLOB] Too many missed PONGs, forcing reconnect');
+            this.forceReconnectClob();
+            return;
+          }
+        }
+        this.pendingPing = true;
+        this.clobWs.send('PING');
+      }
+    }, this.config.pingInterval);
+  }
+
+  /**
+   * Stop CLOB WebSocket ping interval
+   */
+  private stopClobPing(): void {
+    if (this.clobPingInterval) {
+      clearInterval(this.clobPingInterval);
+      this.clobPingInterval = null;
+    }
+  }
+
+  /**
+   * Start watchdog - aggressive timeouts for HFT
+   * Separates actual data time from heartbeat time
+   */
+  private startClobWatchdog(): void {
+    this.stopClobWatchdog();
+    this.clobWatchdogInterval = setInterval(() => {
+      const now = Date.now();
+      const timeSinceLastData = now - this.lastClobDataTime;
+      const timeSinceLastMessage = now - this.lastClobMessageTime;
+
+      // If we have subscriptions but no data for 5 seconds, reconnect (HFT aggressive)
+      if (this.clobSubscribedAssets.size > 0 && this.lastClobDataTime > 0 && timeSinceLastData > 5000) {
+        this.log(`[CLOB] Watchdog: No data for ${Math.round(timeSinceLastData / 1000)}s, forcing reconnect`);
+        this.forceReconnectClob();
+        return;
+      }
+
+      // If no messages at all (including PONG) for 10 seconds, connection is likely dead
+      if (this.lastClobMessageTime > 0 && timeSinceLastMessage > 10000) {
+        this.log(`[CLOB] Watchdog: No messages for ${Math.round(timeSinceLastMessage / 1000)}s, forcing reconnect`);
+        this.forceReconnectClob();
+      }
+    }, 1000); // Check every 1 second for HFT
+  }
+
+  /**
+   * Stop watchdog
+   */
+  private stopClobWatchdog(): void {
+    if (this.clobWatchdogInterval) {
+      clearInterval(this.clobWatchdogInterval);
+      this.clobWatchdogInterval = null;
+    }
+  }
+
+  /**
+   * Calculate reconnect delay with exponential backoff and jitter
+   */
+  private getReconnectDelay(): number {
+    const delay = Math.min(
+      this.RECONNECT_BASE_DELAY * Math.pow(2, this.reconnectAttempts),
+      this.RECONNECT_MAX_DELAY
+    );
+    // Add 10% random jitter to prevent thundering herd
+    return Math.round(delay + Math.random() * delay * 0.1);
+  }
+
+  /**
+   * Schedule a reconnection with exponential backoff
+   */
+  private scheduleReconnect(): void {
+    // Clear any existing reconnect timeout
+    if (this.clobReconnectTimeout) {
+      clearTimeout(this.clobReconnectTimeout);
+      this.clobReconnectTimeout = null;
+    }
+
+    if (this.reconnectAttempts >= this.RECONNECT_MAX_ATTEMPTS) {
+      this.log(`[CLOB] Max reconnect attempts (${this.RECONNECT_MAX_ATTEMPTS}) reached, giving up`);
+      this.emit('clobMaxReconnectReached');
+      return;
+    }
+
+    const delay = this.getReconnectDelay();
+    this.reconnectAttempts++;
+    this.log(`[CLOB] Scheduling reconnect in ${delay}ms (attempt ${this.reconnectAttempts}/${this.RECONNECT_MAX_ATTEMPTS})`);
+
+    this.clobReconnectTimeout = setTimeout(() => {
+      this.connectClobWs();
+    }, delay);
+  }
+
+  /**
+   * Force reconnect CLOB WebSocket
+   * Properly cleans up resources before reconnecting
+   */
+  private forceReconnectClob(): void {
+    this.log('[CLOB] Force reconnecting...');
+
+    // Stop all intervals first
+    this.stopClobPing();
+    this.stopClobWatchdog();
+
+    // Clean up existing connection properly
+    if (this.clobWs) {
+      // Remove event handlers to prevent callbacks during cleanup
+      const ws = this.clobWs;
+      this.clobWs = null;
+
+      // Clean up asynchronously to avoid blocking
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+      } catch (error) {
+        this.log(`[CLOB] Error during cleanup: ${error}`);
+      }
+    }
+
+    this.clobConnected = false;
+    this.clobConnecting = false;
+
+    // Use exponential backoff for reconnection
+    this.scheduleReconnect();
+  }
+
+  /**
+   * Send subscribe message to CLOB WebSocket
+   */
+  private sendClobSubscribe(assetIds: string[]): void {
+    if (this.clobWs && this.clobWs.readyState === WebSocket.OPEN) {
+      const msg = JSON.stringify({
+        assets_ids: assetIds,
+        type: 'market',
+      });
+      this.log(`[CLOB] Subscribing to ${assetIds.length} assets`);
+      this.clobWs.send(msg);
+    }
+  }
+
+  /**
+   * Send unsubscribe message to CLOB WebSocket
+   */
+  private sendClobUnsubscribe(assetIds: string[]): void {
+    if (this.clobWs && this.clobWs.readyState === WebSocket.OPEN) {
+      const msg = JSON.stringify({
+        assets_ids: assetIds,
+        operation: 'unsubscribe',
+      });
+      this.clobWs.send(msg);
+    }
+  }
+
+  /**
+   * Handle CLOB WebSocket messages
+   */
+  private handleClobMessage(data: string): void {
+    // Update last message time for watchdog (includes PONG)
+    this.lastClobMessageTime = Date.now();
+
+    // Handle PONG response - track for health monitoring
+    if (data === 'PONG' || data === 'pong') {
+      this.pendingPing = false;
+      this.missedPongs = 0;
+      this.lastPongTime = Date.now();
+      return;
+    }
+
+    // Update last data time (actual data, not heartbeat)
+    this.lastClobDataTime = Date.now();
+
+    try {
+      const message = JSON.parse(data);
+      const eventType = message.event_type;
+
+      switch (eventType) {
+        case 'book': {
+          const book = this.parseClobOrderbook(message);
+          this.bookCache.set(book.assetId, book);
+          this.emit('orderbook', book);
+
+          // Also emit derived price
+          const priceUpdate = this.calculateDerivedPrice(book.assetId, book);
+          if (priceUpdate) {
+            this.priceCache.set(book.assetId, priceUpdate);
+            this.emit('price', priceUpdate);
+          }
+          break;
+        }
+
+        case 'price_change': {
+          const change = this.parseClobPriceChange(message);
+          this.emit('priceChange', change);
+
+          // Update orderbook cache with new best bid/ask if available
+          if (message.price_changes && Array.isArray(message.price_changes)) {
+            for (const pc of message.price_changes) {
+              const assetId = pc.asset_id;
+              if (assetId && (pc.best_bid || pc.best_ask)) {
+                const existingBook = this.bookCache.get(assetId);
+                if (existingBook) {
+                  // Update with new best bid/ask
+                  if (pc.best_bid) {
+                    const bestBid = parseFloat(pc.best_bid);
+                    if (!isNaN(bestBid) && (existingBook.bids.length === 0 || existingBook.bids[0].price !== bestBid)) {
+                      existingBook.bids = [{ price: bestBid, size: 0 }, ...existingBook.bids.slice(1)];
+                    }
+                  }
+                  if (pc.best_ask) {
+                    const bestAsk = parseFloat(pc.best_ask);
+                    if (!isNaN(bestAsk) && (existingBook.asks.length === 0 || existingBook.asks[0].price !== bestAsk)) {
+                      existingBook.asks = [{ price: bestAsk, size: 0 }, ...existingBook.asks.slice(1)];
+                    }
+                  }
+                  existingBook.timestamp = Date.now();
+                  this.emit('orderbook', existingBook);
+
+                  // Emit derived price
+                  const priceUpdate = this.calculateDerivedPrice(assetId, existingBook);
+                  if (priceUpdate) {
+                    this.priceCache.set(assetId, priceUpdate);
+                    this.emit('price', priceUpdate);
+                  }
+                }
+              }
+            }
+          }
+          break;
+        }
+
+        case 'last_trade_price': {
+          const trade = this.parseClobLastTrade(message);
+          this.lastTradeCache.set(trade.assetId, trade);
+          this.emit('lastTrade', trade);
+          break;
+        }
+
+        case 'tick_size_change': {
+          const change = this.parseClobTickSizeChange(message);
+          this.emit('tickSizeChange', change);
+          break;
+        }
+
+        default:
+          this.log(`[CLOB] Unknown event type: ${eventType}`);
+      }
+    } catch (error) {
+      this.log(`[CLOB] Failed to parse message: ${error}`);
+    }
+  }
+
+  /**
+   * Parse CLOB orderbook message
+   */
+  private parseClobOrderbook(message: Record<string, unknown>): OrderbookSnapshot {
+    const bidsRaw = message.bids as Array<{ price: string; size: string }> || [];
+    const asksRaw = message.asks as Array<{ price: string; size: string }> || [];
+
+    const bids = bidsRaw
+      .map(l => ({ price: parseFloat(l.price), size: parseFloat(l.size) }))
+      .sort((a, b) => b.price - a.price);
+
+    const asks = asksRaw
+      .map(l => ({ price: parseFloat(l.price), size: parseFloat(l.size) }))
+      .sort((a, b) => a.price - b.price);
+
+    const tokenId = message.asset_id as string || '';
+    return {
+      tokenId,
+      assetId: tokenId,
+      market: message.market as string || '',
+      bids,
+      asks,
+      timestamp: this.normalizeTimestamp(message.timestamp),
+      tickSize: '0.01',
+      minOrderSize: '1',
+      hash: message.hash as string || '',
+    };
+  }
+
+  /**
+   * Parse CLOB price change message
+   */
+  private parseClobPriceChange(message: Record<string, unknown>): PriceChange {
+    const priceChanges = message.price_changes as Array<Record<string, unknown>> || [];
+
+    // Return first price change or empty
+    if (priceChanges.length > 0) {
+      const pc = priceChanges[0];
+      return {
+        assetId: pc.asset_id as string || '',
+        changes: [{ price: pc.price as string || '0', size: pc.size as string || '0' }],
+        timestamp: this.normalizeTimestamp(message.timestamp),
+      };
+    }
+
+    return {
+      assetId: '',
+      changes: [],
+      timestamp: Date.now(),
+    };
+  }
+
+  /**
+   * Parse CLOB last trade message
+   */
+  private parseClobLastTrade(message: Record<string, unknown>): LastTradeInfo {
+    return {
+      assetId: message.asset_id as string || '',
+      price: parseFloat(message.price as string) || 0,
+      side: message.side as 'BUY' | 'SELL' || 'BUY',
+      size: parseFloat(message.size as string) || 0,
+      timestamp: this.normalizeTimestamp(message.timestamp),
+    };
+  }
+
+  /**
+   * Parse CLOB tick size change message
+   */
+  private parseClobTickSizeChange(message: Record<string, unknown>): TickSizeChange {
+    return {
+      assetId: message.asset_id as string || '',
+      oldTickSize: message.old_tick_size as string || '',
+      newTickSize: message.new_tick_size as string || '',
+      timestamp: this.normalizeTimestamp(message.timestamp),
+    };
+  }
+
+  /**
+   * Disconnect from WebSocket servers
+   * Ensures complete cleanup of all resources
+   */
+  disconnect(): void {
+    this.log('[Service] Disconnecting all connections...');
+
+    // Disconnect RTDS - ensure complete cleanup
+    if (this.client) {
+      try {
+        this.client.disconnect();
+      } catch (error) {
+        this.log(`[RTDS] Error during disconnect: ${error}`);
+      }
+      this.client = null;
+      this.connected = false;
+      this.subscriptionMessages.clear();
+    }
+
+    // Disconnect CLOB WebSocket
+    this.disconnectClobWs();
+
+    // Clear all subscriptions
+    this.subscriptions.clear();
+  }
+
+  /**
+   * Disconnect CLOB WebSocket with complete cleanup
+   */
+  private disconnectClobWs(): void {
+    this.log('[CLOB] Disconnecting...');
+
+    // Set flag to prevent reconnection
+    this.clobDisconnecting = true;
+
+    // Clear reconnect timeout
+    if (this.clobReconnectTimeout) {
+      clearTimeout(this.clobReconnectTimeout);
+      this.clobReconnectTimeout = null;
+    }
+
+    // Stop intervals
+    this.stopClobPing();
+    this.stopClobWatchdog();
+
+    // Clean up connection
+    this.cleanupClobConnection();
+
+    // Reset state
+    this.clobConnected = false;
+    this.clobConnecting = false;
+    this.reconnectAttempts = 0;
+
+    this.log('[CLOB] Disconnected');
+  }
+
+  /**
+   * Clean up CLOB WebSocket connection and event handlers
+   * Centralized cleanup to prevent leaks
+   */
+  private cleanupClobConnection(): void {
+    if (!this.clobWs) {
+      return;
+    }
+
+    const ws = this.clobWs;
+    this.clobWs = null;
+
+    try {
+      // Remove all event handlers to prevent callbacks
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+
+      // Close if not already closed
+      if (ws.readyState !== WebSocket.CLOSED) {
+        ws.close();
+      }
+    } catch (error) {
+      this.log(`[CLOB] Error during connection cleanup: ${error}`);
+    }
+  }
+
+  /**
+   * Check if connected (both RTDS and CLOB)
    */
   isConnected(): boolean {
     return this.connected;
   }
 
+  /**
+   * Check if CLOB WebSocket is connected
+   */
+  isClobConnected(): boolean {
+    return this.clobConnected;
+  }
+
+  /**
+   * Check if fully connected (both RTDS and CLOB)
+   */
+  isFullyConnected(): boolean {
+    return this.connected && this.clobConnected;
+  }
+
+  /**
+   * Get detailed connection status for debugging and monitoring
+   */
+  getConnectionStatus(): {
+    rtds: boolean;
+    clob: boolean;
+    overall: boolean;
+    lastClobData: number;
+    lastClobPong: number;
+    reconnectAttempts: number;
+    missedPongs: number;
+    connectionCount: number;
+    clobConnecting: boolean;
+    clobDisconnecting: boolean;
+  } {
+    return {
+      rtds: this.connected,
+      clob: this.clobConnected,
+      overall: this.connected && this.clobConnected,
+      lastClobData: this.lastClobDataTime,
+      lastClobPong: this.lastPongTime,
+      reconnectAttempts: this.reconnectAttempts,
+      missedPongs: this.missedPongs,
+      connectionCount: this.clobConnectionCount,
+      clobConnecting: this.clobConnecting,
+      clobDisconnecting: this.clobDisconnecting,
+    };
+  }
+
+  /**
+   * Reset reconnection attempts (useful after manual intervention)
+   */
+  resetReconnectAttempts(): void {
+    this.reconnectAttempts = 0;
+    this.log('[CLOB] Reconnect attempts reset');
+  }
+
   // ============================================================================
-  // Market Data Subscriptions (clob_market)
+  // Market Data Subscriptions (via CLOB WebSocket - stable, official)
   // ============================================================================
 
   /**
-   * Subscribe to market data (orderbook, prices, trades)
+   * Subscribe to market data (orderbook, prices, trades) via RTDS
    * @param tokenIds - Array of token IDs to subscribe to
    * @param handlers - Event handlers
    */
@@ -334,17 +954,15 @@ export class RealtimeServiceV2 extends EventEmitter {
     const subId = `market_${++this.subscriptionIdCounter}`;
     const filterStr = JSON.stringify(tokenIds);
 
-    // Subscribe to all market data types
+    // Subscribe via RTDS
     const subscriptions = [
       { topic: 'clob_market', type: 'agg_orderbook', filters: filterStr },
       { topic: 'clob_market', type: 'price_change', filters: filterStr },
       { topic: 'clob_market', type: 'last_trade_price', filters: filterStr },
-      { topic: 'clob_market', type: 'tick_size_change', filters: filterStr },
     ];
-
     const subMsg = { subscriptions };
     this.sendSubscription(subMsg);
-    this.subscriptionMessages.set(subId, subMsg);  // Store for reconnection
+    this.subscriptionMessages.set(subId, subMsg);
 
     // Register handlers
     const orderbookHandler = (book: OrderbookSnapshot) => {
@@ -382,13 +1000,22 @@ export class RealtimeServiceV2 extends EventEmitter {
       type: '*',
       tokenIds,
       unsubscribe: () => {
+        // Remove event handlers first
         this.off('orderbook', orderbookHandler);
         this.off('priceChange', priceChangeHandler);
         this.off('lastTrade', lastTradeHandler);
         this.off('tickSizeChange', tickSizeHandler);
-        this.sendUnsubscription({ subscriptions });
+
+        // Send unsubscribe message (may be async, but don't wait)
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[Market] Error sending unsubscribe: ${error}`);
+        }
+
+        // Clean up tracking maps
         this.subscriptions.delete(subId);
-        this.subscriptionMessages.delete(subId);  // Remove from reconnection list
+        this.subscriptionMessages.delete(subId);
       },
     };
 
@@ -493,7 +1120,9 @@ export class RealtimeServiceV2 extends EventEmitter {
       { topic: 'clob_market', type: 'market_resolved' },
     ];
 
-    this.sendSubscription({ subscriptions });
+    const subMsg = { subscriptions };
+    this.sendSubscription(subMsg);
+    this.subscriptionMessages.set(subId, subMsg);
 
     const handler = (event: MarketEvent) => handlers.onMarketEvent?.(event);
     this.on('marketEvent', handler);
@@ -504,8 +1133,15 @@ export class RealtimeServiceV2 extends EventEmitter {
       type: 'lifecycle',
       unsubscribe: () => {
         this.off('marketEvent', handler);
-        this.sendUnsubscription({ subscriptions });
+
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[MarketEvent] Error sending unsubscribe: ${error}`);
+        }
+
         this.subscriptions.delete(subId);
+        this.subscriptionMessages.delete(subId);
       },
     };
 
@@ -529,7 +1165,9 @@ export class RealtimeServiceV2 extends EventEmitter {
       { topic: 'clob_user', type: '*', clob_auth: credentials },
     ];
 
-    this.sendSubscription({ subscriptions });
+    const subMsg = { subscriptions };
+    this.sendSubscription(subMsg);
+    this.subscriptionMessages.set(subId, subMsg);
 
     const orderHandler = (order: UserOrder) => handlers.onOrder?.(order);
     const tradeHandler = (trade: UserTrade) => handlers.onTrade?.(trade);
@@ -544,8 +1182,15 @@ export class RealtimeServiceV2 extends EventEmitter {
       unsubscribe: () => {
         this.off('userOrder', orderHandler);
         this.off('userTrade', tradeHandler);
-        this.sendUnsubscription({ subscriptions });
+
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[UserEvent] Error sending unsubscribe: ${error}`);
+        }
+
         this.subscriptions.delete(subId);
+        this.subscriptionMessages.delete(subId);
       },
     };
 
@@ -586,7 +1231,9 @@ export class RealtimeServiceV2 extends EventEmitter {
           { topic: 'activity', type: 'orders_matched' },
         ];
 
-    this.sendSubscription({ subscriptions });
+    const subMsg = { subscriptions };
+    this.sendSubscription(subMsg);
+    this.subscriptionMessages.set(subId, subMsg);
 
     const handler = (trade: ActivityTrade) => handlers.onTrade?.(trade);
     this.on('activityTrade', handler);
@@ -597,8 +1244,15 @@ export class RealtimeServiceV2 extends EventEmitter {
       type: '*',
       unsubscribe: () => {
         this.off('activityTrade', handler);
-        this.sendUnsubscription({ subscriptions });
+
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[Activity] Error sending unsubscribe: ${error}`);
+        }
+
         this.subscriptions.delete(subId);
+        this.subscriptionMessages.delete(subId);
       },
     };
 
@@ -634,7 +1288,9 @@ export class RealtimeServiceV2 extends EventEmitter {
       filters: JSON.stringify({ symbol }),
     }));
 
-    this.sendSubscription({ subscriptions });
+    const subMsg = { subscriptions };
+    this.sendSubscription(subMsg);
+    this.subscriptionMessages.set(subId, subMsg);
 
     const handler = (price: CryptoPrice) => {
       if (symbols.includes(price.symbol)) {
@@ -649,8 +1305,15 @@ export class RealtimeServiceV2 extends EventEmitter {
       type: 'update',
       unsubscribe: () => {
         this.off('cryptoPrice', handler);
-        this.sendUnsubscription({ subscriptions });
+
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[CryptoPrice] Error sending unsubscribe: ${error}`);
+        }
+
         this.subscriptions.delete(subId);
+        this.subscriptionMessages.delete(subId);
       },
     };
 
@@ -688,7 +1351,13 @@ export class RealtimeServiceV2 extends EventEmitter {
       type: 'update',
       unsubscribe: () => {
         this.off('cryptoChainlinkPrice', handler);
-        this.sendUnsubscription({ subscriptions });
+
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[CryptoChainlink] Error sending unsubscribe: ${error}`);
+        }
+
         this.subscriptions.delete(subId);
         this.subscriptionMessages.delete(subId);  // Remove from reconnection list
       },
@@ -716,7 +1385,9 @@ export class RealtimeServiceV2 extends EventEmitter {
       filters: JSON.stringify({ symbol }),
     }));
 
-    this.sendSubscription({ subscriptions });
+    const subMsg = { subscriptions };
+    this.sendSubscription(subMsg);
+    this.subscriptionMessages.set(subId, subMsg);
 
     const handler = (price: EquityPrice) => {
       if (symbols.includes(price.symbol)) {
@@ -731,8 +1402,15 @@ export class RealtimeServiceV2 extends EventEmitter {
       type: 'update',
       unsubscribe: () => {
         this.off('equityPrice', handler);
-        this.sendUnsubscription({ subscriptions });
+
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[EquityPrice] Error sending unsubscribe: ${error}`);
+        }
+
         this.subscriptions.delete(subId);
+        this.subscriptionMessages.delete(subId);
       },
     };
 
@@ -767,7 +1445,9 @@ export class RealtimeServiceV2 extends EventEmitter {
       { topic: 'comments', type: 'reaction_removed', filters: filterStr },
     ];
 
-    this.sendSubscription({ subscriptions });
+    const subMsg = { subscriptions };
+    this.sendSubscription(subMsg);
+    this.subscriptionMessages.set(subId, subMsg);
 
     const commentHandler = (comment: Comment) => handlers.onComment?.(comment);
     const reactionHandler = (reaction: Reaction) => handlers.onReaction?.(reaction);
@@ -782,8 +1462,15 @@ export class RealtimeServiceV2 extends EventEmitter {
       unsubscribe: () => {
         this.off('comment', commentHandler);
         this.off('reaction', reactionHandler);
-        this.sendUnsubscription({ subscriptions });
+
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[Comments] Error sending unsubscribe: ${error}`);
+        }
+
         this.subscriptions.delete(subId);
+        this.subscriptionMessages.delete(subId);
       },
     };
 
@@ -815,7 +1502,9 @@ export class RealtimeServiceV2 extends EventEmitter {
       { topic: 'rfq', type: 'quote_expired' },
     ];
 
-    this.sendSubscription({ subscriptions });
+    const subMsg = { subscriptions };
+    this.sendSubscription(subMsg);
+    this.subscriptionMessages.set(subId, subMsg);
 
     const requestHandler = (request: RFQRequest) => handlers.onRequest?.(request);
     const quoteHandler = (quote: RFQQuote) => handlers.onQuote?.(quote);
@@ -830,8 +1519,15 @@ export class RealtimeServiceV2 extends EventEmitter {
       unsubscribe: () => {
         this.off('rfqRequest', requestHandler);
         this.off('rfqQuote', quoteHandler);
-        this.sendUnsubscription({ subscriptions });
+
+        try {
+          this.sendUnsubscription({ subscriptions });
+        } catch (error) {
+          this.log(`[RFQ] Error sending unsubscribe: ${error}`);
+        }
+
         this.subscriptions.delete(subId);
+        this.subscriptionMessages.delete(subId);
       },
     };
 
@@ -883,12 +1579,23 @@ export class RealtimeServiceV2 extends EventEmitter {
   }
 
   /**
-   * Unsubscribe from all
+   * Unsubscribe from all subscriptions safely
+   * Ensures cleanup completes even if individual unsubscribes fail
    */
   unsubscribeAll(): void {
-    for (const sub of this.subscriptions.values()) {
-      sub.unsubscribe();
+    this.log(`[Service] Unsubscribing from ${this.subscriptions.size} subscriptions...`);
+
+    const subscriptionsToRemove = Array.from(this.subscriptions.values());
+
+    // Unsubscribe from each, catching errors to ensure all are processed
+    for (const sub of subscriptionsToRemove) {
+      try {
+        sub.unsubscribe();
+      } catch (error) {
+        this.log(`[Service] Error unsubscribing ${sub.id}: ${error}`);
+      }
     }
+
     this.subscriptions.clear();
     this.subscriptionMessages.clear();  // Clear reconnection list
   }
@@ -1234,7 +1941,12 @@ export class RealtimeServiceV2 extends EventEmitter {
 
   private sendUnsubscription(msg: { subscriptions: Array<{ topic: string; type: string; filters?: string }> }): void {
     if (this.client && this.connected) {
-      this.client.unsubscribe(msg);
+      try {
+        this.client.unsubscribe(msg);
+      } catch (error) {
+        this.log(`[RTDS] Error sending unsubscription: ${error}`);
+        // Don't throw - unsubscribe should be best-effort
+      }
     }
   }
 

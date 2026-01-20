@@ -26,7 +26,7 @@ import { Wallet } from 'ethers';
 import { RateLimiter, ApiType } from '../core/rate-limiter.js';
 import type { UnifiedCache } from '../core/unified-cache.js';
 import { CACHE_TTL } from '../core/unified-cache.js';
-import { PolymarketError, ErrorCode } from '../core/errors.js';
+import { PolymarketError, ErrorCode, ErrorType, classifyErrorType } from '../core/errors.js';
 import type { Side, OrderType } from '../core/types.js';
 
 // Chain IDs
@@ -60,6 +60,20 @@ export const MIN_ORDER_SIZE_SHARES = 5;
 // Side and OrderType are imported from core/types.ts
 // Re-export for backward compatibility
 export type { Side, OrderType } from '../core/types.js';
+
+// Internal interface for CLOB API response
+interface ClobApiResult {
+  success?: boolean;
+  orderID?: string;
+  orderIDs?: string[];
+  transactionsHashes?: string[];
+  errorMsg?: string;
+  error?: string;
+  message?: string;
+  data?: {
+    error?: string;
+  };
+}
 
 export interface ApiCredentials {
   key: string;
@@ -112,6 +126,8 @@ export interface OrderResult {
   orderId?: string;
   orderIds?: string[];
   errorMsg?: string;
+  errorType?: string;
+  errorCode?: string;
   transactionHashes?: string[];
 }
 
@@ -327,22 +343,61 @@ export class TradingService {
           orderType
         );
 
-        const success = result.success === true ||
-          (result.success !== false &&
-            ((result.orderID !== undefined && result.orderID !== '') ||
-              (result.transactionsHashes !== undefined && result.transactionsHashes.length > 0)));
+        const clobResult = result as ClobApiResult;
+
+        const success = clobResult.success === true ||
+          (clobResult.success !== false &&
+            ((clobResult.orderID !== undefined && clobResult.orderID !== '') ||
+              (clobResult.transactionsHashes !== undefined && clobResult.transactionsHashes.length > 0)));
+
+        // Extract error information from multiple possible fields
+        const errorMsg = clobResult.errorMsg ||
+          clobResult.error ||
+          clobResult.message ||
+          clobResult.data?.error ||
+          (!success ? `Order rejected (check logs)` : undefined);
+
+        // Classify error type
+        let errorType: string | undefined;
+        let errorCode: string | undefined;
+        if (errorMsg) {
+          const lowerMsg = errorMsg.toLowerCase();
+          if (lowerMsg.includes('rate limit') || lowerMsg.includes('429')) {
+            errorType = ErrorType.RETRYABLE;
+            errorCode = ErrorCode.RATE_LIMITED;
+          } else if (lowerMsg.includes('unauthorized') || lowerMsg.includes('401') || lowerMsg.includes('forbidden') || lowerMsg.includes('403')) {
+            errorType = ErrorType.FATAL_AUTH;
+            errorCode = lowerMsg.includes('403') ? ErrorCode.FORBIDDEN : ErrorCode.AUTH_FAILED;
+          } else if (lowerMsg.includes('balance') || lowerMsg.includes('insufficient')) {
+            errorType = ErrorType.BUSINESS_LOGIC;
+            errorCode = ErrorCode.INSUFFICIENT_BALANCE;
+          } else if (lowerMsg.includes('rejected') || lowerMsg.includes('invalid')) {
+            errorType = ErrorType.BUSINESS_LOGIC;
+            errorCode = ErrorCode.ORDER_REJECTED;
+          } else {
+            errorType = ErrorType.UNKNOWN;
+            errorCode = ErrorCode.ORDER_FAILED;
+          }
+        }
 
         return {
           success,
-          orderId: result.orderID,
-          orderIds: result.orderIDs,
-          errorMsg: result.errorMsg,
-          transactionHashes: result.transactionsHashes,
+          orderId: clobResult.orderID,
+          orderIds: clobResult.orderIDs,
+          errorMsg,
+          errorType,
+          errorCode,
+          transactionHashes: clobResult.transactionsHashes,
         };
       } catch (error) {
+        const errorType = classifyErrorType(error);
+        const errorCode = error instanceof PolymarketError ? error.code : ErrorCode.ORDER_FAILED;
+
         return {
           success: false,
           errorMsg: `Order failed: ${error instanceof Error ? error.message : String(error)}`,
+          errorType,
+          errorCode,
         };
       }
     });
@@ -387,22 +442,61 @@ export class TradingService {
           orderType
         );
 
-        const success = result.success === true ||
-          (result.success !== false &&
-            ((result.orderID !== undefined && result.orderID !== '') ||
-              (result.transactionsHashes !== undefined && result.transactionsHashes.length > 0)));
+        const clobResult = result as ClobApiResult;
+
+        const success = clobResult.success === true ||
+          (clobResult.success !== false &&
+            ((clobResult.orderID !== undefined && clobResult.orderID !== '') ||
+              (clobResult.transactionsHashes !== undefined && clobResult.transactionsHashes.length > 0)));
+
+        // Extract error information from multiple possible fields
+        const errorMsg = clobResult.errorMsg ||
+          clobResult.error ||
+          clobResult.message ||
+          clobResult.data?.error ||
+          (!success ? `Market order rejected (check logs)` : undefined);
+
+        // Classify error type
+        let errorType: string | undefined;
+        let errorCode: string | undefined;
+        if (errorMsg) {
+          const lowerMsg = errorMsg.toLowerCase();
+          if (lowerMsg.includes('rate limit') || lowerMsg.includes('429')) {
+            errorType = ErrorType.RETRYABLE;
+            errorCode = ErrorCode.RATE_LIMITED;
+          } else if (lowerMsg.includes('unauthorized') || lowerMsg.includes('401') || lowerMsg.includes('forbidden') || lowerMsg.includes('403')) {
+            errorType = ErrorType.FATAL_AUTH;
+            errorCode = lowerMsg.includes('403') ? ErrorCode.FORBIDDEN : ErrorCode.AUTH_FAILED;
+          } else if (lowerMsg.includes('balance') || lowerMsg.includes('insufficient')) {
+            errorType = ErrorType.BUSINESS_LOGIC;
+            errorCode = ErrorCode.INSUFFICIENT_BALANCE;
+          } else if (lowerMsg.includes('rejected') || lowerMsg.includes('invalid')) {
+            errorType = ErrorType.BUSINESS_LOGIC;
+            errorCode = ErrorCode.ORDER_REJECTED;
+          } else {
+            errorType = ErrorType.UNKNOWN;
+            errorCode = ErrorCode.ORDER_FAILED;
+          }
+        }
 
         return {
           success,
-          orderId: result.orderID,
-          orderIds: result.orderIDs,
-          errorMsg: result.errorMsg,
-          transactionHashes: result.transactionsHashes,
+          orderId: clobResult.orderID,
+          orderIds: clobResult.orderIDs,
+          errorMsg,
+          errorType,
+          errorCode,
+          transactionHashes: clobResult.transactionsHashes,
         };
       } catch (error) {
+        const errorType = classifyErrorType(error);
+        const errorCode = error instanceof PolymarketError ? error.code : ErrorCode.ORDER_FAILED;
+
         return {
           success: false,
           errorMsg: `Market order failed: ${error instanceof Error ? error.message : String(error)}`,
+          errorType,
+          errorCode,
         };
       }
     });

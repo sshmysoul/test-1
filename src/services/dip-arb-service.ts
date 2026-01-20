@@ -73,6 +73,130 @@ import {
   isDipArbLeg1Signal,
 } from './dip-arb-types.js';
 
+// ===== Async Mutex =====
+
+/**
+ * 异步互斥锁 - 确保同一时间只有一个异步操作在执行
+ */
+class AsyncMutex {
+  private locked = false;
+  private queue: Array<() => void> = [];
+
+  /**
+   * 获取锁，如果已被占用则等待
+   */
+  async acquire(): Promise<() => void> {
+    if (!this.locked) {
+      this.locked = true;
+      return () => this.release();
+    }
+
+    // 等待锁释放
+    return new Promise<() => void>((resolve) => {
+      this.queue.push(() => {
+        resolve(() => this.release());
+      });
+    });
+  }
+
+  /**
+   * 释放锁
+   */
+  private release(): void {
+    const next = this.queue.shift();
+    if (next) {
+      // 锁仍被占用，传递给下一个等待者
+      next();
+    } else {
+      // 没有等待者，释放锁
+      this.locked = false;
+    }
+  }
+
+  /**
+   * 检查锁是否被占用
+   */
+  isLocked(): boolean {
+    return this.locked;
+  }
+}
+
+// ===== Leg2 Timeout Monitor =====
+
+/**
+ * 独立的 Leg2 超时监控器
+ *
+ * 核心原则：永远不要带着单边敞口进入下一个市场
+ * 使用独立 setTimeout，不依赖 orderbook 更新
+ */
+class Leg2TimeoutMonitor {
+  private timers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  private callbacks: Map<string, () => Promise<void>> = new Map();
+
+  /**
+   * 开始监控 Leg2 超时
+   */
+  startMonitoring(
+    marketId: string,
+    maxWaitMs: number,
+    onTimeout: () => Promise<void>
+  ): void {
+    // 清除旧的监控
+    this.cancelMonitoring(marketId);
+
+    console.log(`[Leg2Monitor] Started: ${marketId.slice(0, 20)}... timeout=${maxWaitMs}ms`);
+
+    this.callbacks.set(marketId, onTimeout);
+
+    const timer = setTimeout(async () => {
+      console.log(`[Leg2Monitor] TIMEOUT: ${marketId.slice(0, 20)}...`);
+      const callback = this.callbacks.get(marketId);
+      if (callback) {
+        try {
+          await callback();
+        } catch (error) {
+          console.error(`[Leg2Monitor] Callback error:`, error);
+        }
+      }
+      this.timers.delete(marketId);
+      this.callbacks.delete(marketId);
+    }, maxWaitMs);
+
+    this.timers.set(marketId, timer);
+  }
+
+  /**
+   * 取消监控（Leg2 成功时调用）
+   */
+  cancelMonitoring(marketId: string): void {
+    const timer = this.timers.get(marketId);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(marketId);
+      this.callbacks.delete(marketId);
+      console.log(`[Leg2Monitor] Cancelled: ${marketId.slice(0, 20)}...`);
+    }
+  }
+
+  /**
+   * 清理所有监控
+   */
+  clearAll(): void {
+    for (const timer of this.timers.values()) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
+    this.callbacks.clear();
+  }
+
+  /**
+   * 检查是否正在监控
+   */
+  isMonitoring(marketId: string): boolean {
+    return this.timers.has(marketId);
+  }
+}
+
 // ===== DipArbService =====
 
 export class DipArbService extends EventEmitter {
@@ -90,7 +214,7 @@ export class DipArbService extends EventEmitter {
   private market: DipArbMarketConfig | null = null;
   private currentRound: DipArbRoundState | null = null;
   private isRunning = false;
-  private isExecuting = false;
+  private executionMutex = new AsyncMutex();
   private lastExecutionTime = 0;
   private stats: DipArbStats;
 
@@ -126,6 +250,9 @@ export class DipArbService extends EventEmitter {
   private readonly ORDERBOOK_LOG_INTERVAL_MS = 10000;  // Log orderbook every 10 seconds
   private orderbookBuffer: Array<{ timestamp: number; upAsk: number; downAsk: number; upDepth: number; downDepth: number }> = [];
   private readonly ORDERBOOK_BUFFER_SIZE = 50;  // Keep 5 seconds of data at ~10 updates/sec
+
+  // ✅ FIX: Independent Leg2 timeout monitor
+  private leg2Monitor: Leg2TimeoutMonitor = new Leg2TimeoutMonitor();
 
   constructor(
     realtimeService: RealtimeServiceV2,
@@ -434,9 +561,80 @@ export class DipArbService extends EventEmitter {
         } catch (mergeError) {
           this.log(`❌ Startup merge error: ${mergeError instanceof Error ? mergeError.message : String(mergeError)}`);
         }
-      } else if (upBalance > 0 || downBalance > 0) {
-        // Has tokens but not enough pairs to merge
+      } else if (upBalance > 0.01 || downBalance > 0.01) {
+        // ✅ FIX: Has tokens but not enough pairs to merge - might be single-sided position from crash
         this.log(`📊 Existing positions: UP=${upBalance.toFixed(2)}, DOWN=${downBalance.toFixed(2)} (no pairs to merge)`);
+
+        // Check if this is a single-sided position that needs to be completed or exited
+        const hasOnlyUp = upBalance > 0.01 && downBalance <= 0.01;
+        const hasOnlyDown = downBalance > 0.01 && upBalance <= 0.01;
+
+        if (hasOnlyUp || hasOnlyDown) {
+          const existingSide = hasOnlyUp ? 'UP' : 'DOWN';
+          const existingBalance = hasOnlyUp ? upBalance : downBalance;
+          const hedgeSide = hasOnlyUp ? 'DOWN' : 'UP';
+
+          this.log(`⚠️ Single-sided position detected: ${existingSide}=${existingBalance.toFixed(2)}`);
+          this.log(`   This may be from a previous crash. Attempting to complete hedge or exit...`);
+
+          // Try to complete the hedge if market is still active
+          const now = Date.now();
+          const timeUntilEnd = this.market.endTime.getTime() - now;
+
+          if (timeUntilEnd > 60000) {  // More than 1 minute until market end
+            // Get current hedge price
+            const hedgePrice = hedgeSide === 'UP'
+              ? (this.upAsks[0]?.price ?? 1)
+              : (this.downAsks[0]?.price ?? 1);
+
+            // Estimate what Leg1 price was (use current price as approximation)
+            const leg1Price = existingSide === 'UP'
+              ? (this.upAsks[0]?.price ?? 0.5)
+              : (this.downAsks[0]?.price ?? 0.5);
+
+            const potentialTotalCost = leg1Price + hedgePrice;
+
+            this.log(`   Current prices: ${existingSide}=${leg1Price.toFixed(4)}, ${hedgeSide}=${hedgePrice.toFixed(4)}, Sum=${potentialTotalCost.toFixed(4)}`);
+
+            // Only complete if profitable
+            if (potentialTotalCost < this.config.sumTarget && this.tradingService) {
+              this.log(`   ✅ Attempting to complete hedge: buying ${hedgeSide} @ ${hedgePrice.toFixed(4)}`);
+
+              try {
+                const targetPrice = hedgePrice * (1 + this.config.maxSlippage);
+                const amount = existingBalance * targetPrice;
+
+                const result = await this.tradingService.createMarketOrder({
+                  tokenId: hedgeSide === 'UP' ? this.market.upTokenId : this.market.downTokenId,
+                  side: 'BUY' as Side,
+                  amount,
+                });
+
+                if (result.success) {
+                  this.log(`   ✅ Recovery hedge completed! Now have ${existingBalance.toFixed(2)} pairs`);
+                  // Merge the new pairs
+                  const mergeResult = await this.ctf.mergeByTokenIds(
+                    this.market.conditionId,
+                    tokenIds,
+                    existingBalance.toString()
+                  );
+                  if (mergeResult.success) {
+                    this.log(`   ✅ Merged recovered pairs: $${mergeResult.usdcReceived || existingBalance.toFixed(2)} USDC.e`);
+                  }
+                } else {
+                  this.log(`   ❌ Recovery hedge failed: ${result.errorMsg}`);
+                }
+              } catch (hedgeError) {
+                this.log(`   ❌ Recovery hedge error: ${hedgeError instanceof Error ? hedgeError.message : String(hedgeError)}`);
+              }
+            } else {
+              this.log(`   ⚠️ Cannot complete hedge profitably (Sum=${potentialTotalCost.toFixed(4)} > ${this.config.sumTarget})`);
+              this.log(`   Position will be managed by normal Leg2 detection or market end settlement`);
+            }
+          } else {
+            this.log(`   ⚠️ Market ending soon (${Math.round(timeUntilEnd / 1000)}s), position will be settled at market end`);
+          }
+        }
       }
     } catch (error) {
       this.log(`Warning: Failed to scan existing pairs: ${error instanceof Error ? error.message : String(error)}`);
@@ -449,20 +647,68 @@ export class DipArbService extends EventEmitter {
   async stop(): Promise<void> {
     if (!this.isRunning) return;
 
+    this.log('Stopping DipArbService...');
+
+    // Use timeout to ensure stop completes even if something hangs
+    const stopPromise = this.performStop();
+    const timeoutPromise = new Promise<void>((resolve) => {
+      setTimeout(() => {
+        this.log('Warning: Stop timeout reached, forcing cleanup');
+        resolve();
+      }, 5000); // 5 second timeout
+    });
+
+    try {
+      await Promise.race([stopPromise, timeoutPromise]);
+    } catch (error) {
+      this.log(`Error during stop: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      // Always mark as stopped
+      this.isRunning = false;
+      this.emit('stopped');
+    }
+  }
+
+  private async performStop(): Promise<void> {
+    // Mark as not running first to prevent new operations
     this.isRunning = false;
 
-    // Stop rotate check
+    // Clear all monitoring timers
+    this.leg2Monitor.clearAll();
     this.stopRotateCheck();
+    this.stopRedeemCheck();
 
-    // Unsubscribe
+    // Unsubscribe from market data
+    const unsubscribePromises: Promise<void>[] = [];
+
     if (this.marketSubscription) {
-      this.marketSubscription.unsubscribe();
-      this.marketSubscription = null;
+      try {
+        this.marketSubscription.unsubscribe();
+        this.marketSubscription = null;
+      } catch (error) {
+        this.log(`Warning: Failed to unsubscribe from market: ${error}`);
+      }
     }
 
     if (this.chainlinkSubscription) {
-      this.chainlinkSubscription.unsubscribe();
-      this.chainlinkSubscription = null;
+      try {
+        this.chainlinkSubscription.unsubscribe();
+        this.chainlinkSubscription = null;
+      } catch (error) {
+        this.log(`Warning: Failed to unsubscribe from chainlink: ${error}`);
+      }
+    }
+
+    // Wait for pending unsubscribe operations with timeout
+    if (unsubscribePromises.length > 0) {
+      try {
+        await Promise.race([
+          Promise.all(unsubscribePromises),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Unsubscribe timeout')), 2000))
+        ]);
+      } catch (error) {
+        this.log(`Warning: Unsubscribe operations timed out`);
+      }
     }
 
     // Update stats
@@ -473,7 +719,10 @@ export class DipArbService extends EventEmitter {
     this.log(`Rounds completed: ${this.stats.roundsSuccessful}`);
     this.log(`Total profit: $${this.stats.totalProfit.toFixed(2)}`);
 
-    this.emit('stopped');
+    // Warn about pending redemptions
+    if (this.pendingRedemptions.length > 0) {
+      this.log(`Warning: ${this.pendingRedemptions.length} pending redemptions were not processed`);
+    }
   }
 
   /**
@@ -534,7 +783,6 @@ export class DipArbService extends EventEmitter {
     const startTime = Date.now();
 
     if (!this.tradingService || !this.market || !this.currentRound) {
-      this.isExecuting = false;  // Reset in case handleSignal() set it
       return {
         success: false,
         leg: 'leg1',
@@ -544,8 +792,10 @@ export class DipArbService extends EventEmitter {
       };
     }
 
+    // ✅ NEW: Acquire mutex lock to prevent concurrent executions
+    const release = await this.executionMutex.acquire();
+
     try {
-      this.isExecuting = true;  // Also set here for manual mode (when not called from handleSignal)
 
       // 计算拆分订单参数
       const splitCount = Math.max(1, this.config.splitOrders);
@@ -612,6 +862,18 @@ export class DipArbService extends EventEmitter {
 
         this.lastExecutionTime = Date.now();
 
+        // ✅ FIX: Start independent timeout monitor for Leg2
+        const timeoutMs = this.config.leg2TimeoutSeconds * 1000;
+        const marketId = this.market.conditionId;
+        this.leg2Monitor.startMonitoring(
+          marketId,
+          timeoutMs,
+          async () => {
+            this.log(`⏰ Leg2 独立超时触发: ${timeoutMs / 1000}s`);
+            await this.forceCompleteOrExit();
+          }
+        );
+
         // Detailed execution logging
         const slippage = ((avgPrice - signal.currentPrice) / signal.currentPrice * 100);
         const execTimeMs = Date.now() - startTime;
@@ -653,7 +915,8 @@ export class DipArbService extends EventEmitter {
         executionTimeMs: Date.now() - startTime,
       };
     } finally {
-      this.isExecuting = false;
+      // ✅ NEW: Release mutex lock
+      release();
     }
   }
 
@@ -664,7 +927,6 @@ export class DipArbService extends EventEmitter {
     const startTime = Date.now();
 
     if (!this.tradingService || !this.market || !this.currentRound) {
-      this.isExecuting = false;  // Reset in case handleSignal() set it
       return {
         success: false,
         leg: 'leg2',
@@ -674,8 +936,10 @@ export class DipArbService extends EventEmitter {
       };
     }
 
+    // ✅ NEW: Acquire mutex lock to prevent concurrent executions
+    const release = await this.executionMutex.acquire();
+
     try {
-      this.isExecuting = true;  // Also set here for manual mode (when not called from handleSignal)
 
       // 计算拆分订单参数
       const splitCount = Math.max(1, this.config.splitOrders);
@@ -748,6 +1012,11 @@ export class DipArbService extends EventEmitter {
         this.stats.totalProfit += this.currentRound.profit * totalSharesFilled;
         this.stats.totalSpent += actualTotalCost * totalSharesFilled;
 
+        // ✅ FIX: Cancel timeout monitor - Leg2 completed successfully
+        if (this.market) {
+          this.leg2Monitor.cancelMonitoring(this.market.conditionId);
+        }
+
         this.lastExecutionTime = Date.now();
 
         // Detailed execution logging
@@ -815,7 +1084,8 @@ export class DipArbService extends EventEmitter {
         executionTimeMs: Date.now() - startTime,
       };
     } finally {
-      this.isExecuting = false;
+      // ✅ NEW: Release mutex lock
+      release();
     }
   }
 
@@ -922,7 +1192,7 @@ export class DipArbService extends EventEmitter {
     });
 
     // Skip signal detection entirely if already executing (prevents duplicate detection logs)
-    if (this.isExecuting) {
+    if (this.executionMutex.isLocked()) {
       return;
     }
 
@@ -1057,30 +1327,16 @@ export class DipArbService extends EventEmitter {
       this.log(`New round: ${roundId}, Price to Beat: ${priceToBeat.toFixed(2)}`);
     }
 
-    // Check for round expiration - exit Leg1 if Leg2 times out
-    if (this.currentRound && this.currentRound.phase === 'leg1_filled') {
+    // ✅ FIX: Backup timeout check (primary mechanism is now Leg2TimeoutMonitor)
+    // This is a safety net in case the independent monitor somehow fails
+    if (this.currentRound && this.currentRound.phase === 'leg1_filled' && this.market) {
       const elapsed = (Date.now() - (this.currentRound.leg1?.timestamp || this.currentRound.startTime)) / 1000;
-      if (elapsed > this.config.leg2TimeoutSeconds) {
-        // ✅ FIX: Exit Leg1 position to avoid unhedged exposure
-        this.log(`⚠️ Leg2 timeout (${elapsed.toFixed(0)}s > ${this.config.leg2TimeoutSeconds}s), exiting Leg1 position...`);
+      const isMonitorActive = this.leg2Monitor.isMonitoring(this.market.conditionId);
 
-        // Try to sell Leg1 position
-        const exitResult = await this.emergencyExitLeg1();
-
-        this.currentRound.phase = 'expired';
-        this.stats.roundsExpired++;
-        this.stats.roundsCompleted++;
-
-        const result: DipArbRoundResult = {
-          roundId: this.currentRound.roundId,
-          status: 'expired',
-          leg1: this.currentRound.leg1,
-          merged: false,
-          exitResult,  // Include exit result for tracking
-        };
-
-        this.emit('roundComplete', result);
-        this.log(`Round expired: ${this.currentRound.roundId} | Exit: ${exitResult?.success ? 'SUCCESS' : 'FAILED'}`);
+      // Only trigger if: 1) timeout exceeded AND 2) independent monitor is not active (already fired or failed)
+      if (elapsed > this.config.leg2TimeoutSeconds && !isMonitorActive) {
+        this.log(`⚠️ Backup timeout check: Leg2 timed out (${elapsed.toFixed(0)}s), forcing completion or exit...`);
+        await this.forceCompleteOrExit();
       }
     }
   }
@@ -1088,8 +1344,10 @@ export class DipArbService extends EventEmitter {
   /**
    * Emergency exit Leg1 position when Leg2 times out
    * Sells the Leg1 tokens at market price to avoid unhedged exposure
+   *
+   * @param sharesToExit - Optional: specific amount of shares to exit (default: all Leg1 shares)
    */
-  private async emergencyExitLeg1(): Promise<DipArbExecutionResult | null> {
+  private async emergencyExitLeg1(sharesToExit?: number): Promise<DipArbExecutionResult | null> {
     if (!this.tradingService || !this.market || !this.currentRound?.leg1) {
       this.log('Cannot exit Leg1: no trading service or position');
       return null;
@@ -1098,15 +1356,22 @@ export class DipArbService extends EventEmitter {
     const leg1 = this.currentRound.leg1;
     const startTime = Date.now();
 
+    // ✅ NEW: Support partial exit
+    const exitShares = sharesToExit ?? leg1.shares;
+    if (exitShares > leg1.shares) {
+      this.log(`⚠️ Cannot exit ${exitShares} shares (only have ${leg1.shares})`);
+      return null;
+    }
+
     try {
-      this.log(`Selling ${leg1.shares} ${leg1.side} tokens...`);
+      this.log(`Selling ${exitShares.toFixed(2)} of ${leg1.shares.toFixed(2)} ${leg1.side} tokens...`);
 
       // Get current price for the token
       const currentPrice = leg1.side === 'UP'
         ? (this.upAsks[0]?.price ?? 0.5)
         : (this.downAsks[0]?.price ?? 0.5);
 
-      const exitAmount = leg1.shares * currentPrice;
+      const exitAmount = exitShares * currentPrice;
 
       // 检查退出金额是否满足最低限额
       if (exitAmount < 1) {
@@ -1129,9 +1394,9 @@ export class DipArbService extends EventEmitter {
 
       if (result.success) {
         const soldPrice = currentPrice;  // Approximate
-        const loss = (leg1.price - soldPrice) * leg1.shares;
+        const loss = (leg1.price - soldPrice) * exitShares;
 
-        this.log(`✅ Leg1 exit successful: sold ${leg1.shares}x ${leg1.side} @ ~${soldPrice.toFixed(4)} | Loss: $${loss.toFixed(2)}`);
+        this.log(`✅ Leg1 exit successful: sold ${exitShares.toFixed(2)}x ${leg1.side} @ ~${soldPrice.toFixed(4)} | Loss: $${loss.toFixed(2)}`);
 
         // Update stats with the loss
         this.stats.totalProfit -= Math.abs(loss);
@@ -1142,7 +1407,7 @@ export class DipArbService extends EventEmitter {
           roundId: this.currentRound.roundId,
           side: leg1.side,
           price: soldPrice,
-          shares: leg1.shares,
+          shares: exitShares,
           orderId: result.orderId,
           executionTimeMs: Date.now() - startTime,
         };
@@ -1165,6 +1430,190 @@ export class DipArbService extends EventEmitter {
         error: error instanceof Error ? error.message : String(error),
         executionTimeMs: Date.now() - startTime,
       };
+    }
+  }
+
+  /**
+   * ✅ FIX: Force complete hedge or exit position before market ends
+   *
+   * Called 30 seconds before market end when only Leg1 is filled.
+   * Strategy:
+   * 1. First, check if Leg2 has any partial fills and adjust accordingly
+   * 2. Try to complete Leg2 at ANY profitable price (relaxed sumTarget)
+   * 3. If Leg2 can't be completed profitably, exit Leg1 at market (matching Leg2 partial fills)
+   */
+  private async forceCompleteOrExit(): Promise<void> {
+    if (!this.tradingService || !this.market || !this.currentRound?.leg1) {
+      this.log('forceCompleteOrExit: No trading service or position');
+      return;
+    }
+
+    const leg1 = this.currentRound.leg1;
+    const hedgeSide: DipArbSide = leg1.side === 'UP' ? 'DOWN' : 'UP';
+    const hedgeTokenId = hedgeSide === 'UP' ? this.market.upTokenId : this.market.downTokenId;
+
+    // ✅ NEW: Check for partial Leg2 fills before proceeding
+    let leg2PartialShares = 0;
+    try {
+      const positions = await this.tradingService.getPositions();
+      const hedgePosition = positions.find(p => p.asset === hedgeTokenId);
+      if (hedgePosition && hedgePosition.size > 0) {
+        leg2PartialShares = hedgePosition.size;
+        this.log(`⚠️ Detected Leg2 partial fill: ${leg2PartialShares.toFixed(2)} shares of ${hedgeSide}`);
+      }
+    } catch (error) {
+      this.log(`⚠️ Could not check Leg2 position: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    const currentHedgePrice = hedgeSide === 'UP'
+      ? (this.upAsks[0]?.price ?? 1)
+      : (this.downAsks[0]?.price ?? 1);
+
+    // Calculate remaining shares needed to complete Leg2
+    const remainingLeg2Shares = Math.max(0, leg1.shares - leg2PartialShares);
+    const potentialTotalCost = leg1.price + currentHedgePrice;
+
+    this.log(`Force complete check: Leg1=${leg1.side}@${leg1.price.toFixed(4)} x${leg1.shares.toFixed(2)}`);
+    this.log(`  Hedge=${hedgeSide}@${currentHedgePrice.toFixed(4)}, Partial=${leg2PartialShares.toFixed(2)}, Remaining=${remainingLeg2Shares.toFixed(2)}`);
+    this.log(`  TotalCost=${potentialTotalCost.toFixed(4)}`);
+
+    // ✅ Strategy 1: Try to complete remaining Leg2 if total cost < 1.0
+    if (remainingLeg2Shares > 0 && potentialTotalCost < 1.0) {
+      this.log(`✅ Completing remaining Leg2 (${remainingLeg2Shares.toFixed(2)} shares): ${hedgeSide}@${currentHedgePrice.toFixed(4)}`);
+
+      try {
+        const targetPrice = currentHedgePrice * (1 + this.config.maxSlippage);
+        const amountPerOrder = remainingLeg2Shares * targetPrice;
+
+        const result = await this.tradingService.createMarketOrder({
+          tokenId: hedgeTokenId,
+          side: 'BUY' as Side,
+          amount: amountPerOrder,
+        });
+
+        if (result.success) {
+          // Record complete leg2 fill (partial + new)
+          const totalLeg2Shares = leg2PartialShares + remainingLeg2Shares;
+          this.currentRound.leg2 = {
+            side: hedgeSide,
+            price: currentHedgePrice,
+            shares: totalLeg2Shares,
+            timestamp: Date.now(),
+            tokenId: hedgeTokenId,
+          };
+          this.currentRound.phase = 'completed';
+          this.currentRound.totalCost = potentialTotalCost;
+          this.currentRound.profit = 1 - potentialTotalCost;
+
+          this.stats.leg2Filled++;
+          this.stats.roundsSuccessful++;
+          this.stats.roundsCompleted++;
+          this.stats.totalProfit += this.currentRound.profit * totalLeg2Shares;
+
+          // Cancel monitor - we completed successfully
+          this.leg2Monitor.cancelMonitoring(this.market.conditionId);
+
+          this.log(`✅ Force Leg2 SUCCESS: ${hedgeSide}@${currentHedgePrice.toFixed(4)} x${totalLeg2Shares.toFixed(2)}, Profit=${((1 - potentialTotalCost) * 100).toFixed(2)}%`);
+
+          // Emit round complete event
+          const roundResult: DipArbRoundResult = {
+            roundId: this.currentRound.roundId,
+            status: 'completed',
+            leg1: this.currentRound.leg1,
+            leg2: this.currentRound.leg2,
+            totalCost: this.currentRound.totalCost,
+            profit: this.currentRound.profit,
+            profitRate: this.currentRound.profit,
+            merged: false,
+          };
+          this.emit('roundComplete', roundResult);
+
+          // Auto merge if enabled
+          if (this.config.autoMerge) {
+            await this.merge();
+          }
+          return;
+        } else {
+          this.log(`❌ Force Leg2 failed: ${result.errorMsg}`);
+        }
+      } catch (error) {
+        this.log(`❌ Force Leg2 error: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else if (remainingLeg2Shares === 0) {
+      this.log(`✅ Leg2 already fully filled (${leg2PartialShares.toFixed(2)} shares), marking as complete`);
+
+      // Record complete leg2
+      this.currentRound.leg2 = {
+        side: hedgeSide,
+        price: currentHedgePrice,
+        shares: leg2PartialShares,
+        timestamp: Date.now(),
+        tokenId: hedgeTokenId,
+      };
+      this.currentRound.phase = 'completed';
+      this.currentRound.totalCost = potentialTotalCost;
+      this.currentRound.profit = 1 - potentialTotalCost;
+
+      this.stats.leg2Filled++;
+      this.stats.roundsSuccessful++;
+      this.stats.roundsCompleted++;
+      this.stats.totalProfit += this.currentRound.profit * leg2PartialShares;
+
+      this.leg2Monitor.cancelMonitoring(this.market.conditionId);
+      return;
+    } else {
+      this.log(`⚠️ Leg2 would result in loss (TotalCost=${potentialTotalCost.toFixed(4)} > 1.0), trying to exit Leg1 instead`);
+    }
+
+    // ✅ Strategy 2: Exit Leg1 at market price (matching Leg2 partial fills)
+    // If Leg2 has partial fills, only exit the unhedged portion of Leg1
+    const unhedgedLeg1Shares = leg1.shares - leg2PartialShares;
+
+    if (unhedgedLeg1Shares > 0) {
+      this.log(`🚪 Exiting unhedged Leg1 position (${unhedgedLeg1Shares.toFixed(2)} shares)...`);
+      const exitResult = await this.emergencyExitLeg1(unhedgedLeg1Shares);
+
+      // Cancel monitor regardless of exit success
+      this.leg2Monitor.cancelMonitoring(this.market.conditionId);
+
+      if (exitResult?.success) {
+        this.log(`✅ Force exit Leg1 successful`);
+
+        // If we had partial Leg2, keep those shares hedged
+        if (leg2PartialShares > 0) {
+          this.log(`✅ Keeping ${leg2PartialShares.toFixed(2)} shares hedged (Leg1+Leg2)`);
+          this.currentRound.leg2 = {
+            side: hedgeSide,
+            price: currentHedgePrice,
+            shares: leg2PartialShares,
+            timestamp: Date.now(),
+            tokenId: hedgeTokenId,
+          };
+          // Adjust Leg1 shares to match hedged amount
+          this.currentRound.leg1.shares = leg2PartialShares;
+          this.currentRound.phase = 'completed';
+          this.stats.leg2Filled++;
+          this.stats.roundsSuccessful++;
+        } else {
+          this.currentRound.phase = 'expired';
+          this.stats.roundsExpired++;
+        }
+        this.stats.roundsCompleted++;
+
+        // Emit round complete event
+        const roundResult: DipArbRoundResult = {
+          roundId: this.currentRound.roundId,
+          status: 'expired',
+          leg1: this.currentRound.leg1,
+          merged: false,
+          exitResult,
+        };
+        this.emit('roundComplete', roundResult);
+      } else {
+        this.log(`❌ Force exit Leg1 failed: ${exitResult?.error || 'unknown error'}`);
+        this.log(`⚠️ Position will be held to market end - may result in loss if wrong side`);
+        // Don't change phase - position will be handled at market end in checkRotation
+      }
     }
   }
 
@@ -1447,8 +1896,8 @@ export class DipArbService extends EventEmitter {
     }
 
     // Auto-execute mode: only emit and log if we will actually execute
-    // Note: isExecuting is already checked in processOrderbook(), this is a safety guard
-    if (this.isExecuting) {
+    // Note: isLocked() is already checked in processOrderbook(), this is a safety guard
+    if (this.executionMutex.isLocked()) {
       return;
     }
 
@@ -1462,11 +1911,8 @@ export class DipArbService extends EventEmitter {
       return;
     }
 
-    // CRITICAL: Set isExecuting immediately to prevent duplicate signals from being processed
-    // This must happen before any async operations or emit() calls
-    this.isExecuting = true;
-
     // Will execute - now emit signal and log
+    // Note: Mutex lock will be acquired in executeLeg1/executeLeg2
     this.stats.signalsDetected++;
     this.emit('signal', signal);
 
@@ -1940,6 +2386,13 @@ export class DipArbService extends EventEmitter {
       }
     }
 
+    // ✅ FIX: Pre-market-end check - try to complete or exit incomplete positions 30s before end
+    const preEndMs = 30 * 1000;  // 30 seconds before end
+    if (timeUntilEnd > 0 && timeUntilEnd <= preEndMs && this.currentRound?.phase === 'leg1_filled') {
+      this.log(`⚠️ Market ending in ${Math.round(timeUntilEnd / 1000)}s with incomplete position - forcing Leg2 or exit...`);
+      await this.forceCompleteOrExit();
+    }
+
     // Market ended - settle and rotate
     if (timeUntilEnd <= 0) {
       this.log(`Market ended ${Math.round(-timeUntilEnd / 1000)}s ago, initiating rotation...`);
@@ -1948,10 +2401,23 @@ export class DipArbService extends EventEmitter {
       if (this.autoRotateConfig.autoSettle && this.currentRound?.leg1) {
         const strategy = this.autoRotateConfig.settleStrategy || 'redeem';
 
-        if (strategy === 'redeem') {
-          // For redeem strategy, add to pending queue (will be processed after 5 min wait)
+        // ✅ FIX: Only use redeem if BOTH legs are filled (complete hedge)
+        // For incomplete positions (only leg1), exit was already attempted in pre-end check
+        const isCompleteHedge = this.currentRound.leg1 && this.currentRound.leg2;
+
+        if (strategy === 'redeem' && isCompleteHedge) {
+          // For redeem strategy with complete hedge, add to pending queue
           this.addPendingRedemption(this.market, this.currentRound);
-          this.log(`Position added to pending redemption queue (will redeem after ${this.autoRotateConfig.redeemWaitMinutes || 5}min)`);
+          this.log(`✅ Complete hedge added to pending redemption queue (will redeem after ${this.autoRotateConfig.redeemWaitMinutes || 5}min)`);
+        } else if (strategy === 'redeem' && !isCompleteHedge) {
+          // ✅ FIX: Incomplete hedge - try emergency exit one more time, then add to redemption as last resort
+          this.log(`⚠️ Incomplete hedge at market end - attempting final emergency exit...`);
+          const exitResult = await this.emergencyExitLeg1();
+          if (!exitResult?.success) {
+            // Exit failed - add to redemption as last resort (may lose money if wrong side)
+            this.log(`⚠️ Emergency exit failed - adding incomplete position to redemption queue (may lose if wrong side)`);
+            this.addPendingRedemption(this.market, this.currentRound);
+          }
         } else {
           // For sell strategy, execute immediately
           const settleResult = await this.settle('sell');

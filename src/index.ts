@@ -11,7 +11,7 @@
 // Core infrastructure
 export { RateLimiter, ApiType } from './core/rate-limiter.js';
 export { Cache, CACHE_TTL } from './core/cache.js';
-export { PolymarketError, ErrorCode, withRetry } from './core/errors.js';
+export { PolymarketError, ErrorCode, ErrorType, withRetry, classifyErrorType } from './core/errors.js';
 export * from './core/types.js';
 
 // Cache integration (new)
@@ -509,20 +509,91 @@ export class PolymarketSDK {
   }
 
   /**
-   * Stop SDK - disconnect all services and clean up
+   * Stop SDK - disconnect all services and clean up gracefully
+   *
+   * Shutdown order (by dependency):
+   * 1. Stop DipArb (depends on realtime + trading)
+   * 2. Stop SmartMoney (depends on realtime + trading)
+   * 3. Disconnect realtime WebSocket
+   *
+   * Includes timeout protection to prevent hanging.
    */
-  stop(): void {
-    this.dipArb.stop();
-    this.smartMoney.disconnect();
-    this.realtime.disconnect();
+  async stop(): Promise<void> {
+    const timeout = 10000; // 10 second timeout
+    const stopPromise = this.performGracefulShutdown();
+    const timeoutPromise = new Promise<void>((resolve) => {
+      setTimeout(() => {
+        console.warn('[PolymarketSDK] Stop timeout reached, forcing shutdown');
+        resolve();
+      }, timeout);
+    });
+
+    try {
+      await Promise.race([stopPromise, timeoutPromise]);
+    } catch (error) {
+      console.error('[PolymarketSDK] Error during stop:', error);
+    }
+  }
+
+  /**
+   * Internal graceful shutdown implementation
+   */
+  private async performGracefulShutdown(): Promise<void> {
+    const shutdownSteps: Array<{ name: string; fn: () => Promise<void> }> = [
+      {
+        name: 'DipArbService',
+        fn: async () => {
+          try {
+            await this.dipArb.stop();
+          } catch (error) {
+            console.error('[PolymarketSDK] Failed to stop DipArb:', error);
+          }
+        }
+      },
+      {
+        name: 'SmartMoneyService',
+        fn: async () => {
+          try {
+            this.smartMoney.disconnect();
+          } catch (error) {
+            console.error('[PolymarketSDK] Failed to disconnect SmartMoney:', error);
+          }
+        }
+      },
+      {
+        name: 'RealtimeService',
+        fn: async () => {
+          try {
+            this.realtime.disconnect();
+          } catch (error) {
+            console.error('[PolymarketSDK] Failed to disconnect Realtime:', error);
+          }
+        }
+      }
+    ];
+
+    // Execute shutdown steps with individual timeouts
+    for (const step of shutdownSteps) {
+      try {
+        await Promise.race([
+          step.fn(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error(`${step.name} timeout`)), 3000)
+          )
+        ]);
+      } catch (error) {
+        console.error(`[PolymarketSDK] ${step.name} shutdown failed:`, error);
+        // Continue with next step even if this one fails
+      }
+    }
   }
 
   /**
    * Disconnect all services and clean up
    * @deprecated Use stop() instead
    */
-  disconnect(): void {
-    this.stop();
+  async disconnect(): Promise<void> {
+    await this.stop();
   }
 
   // ===== Unified Market Access =====
